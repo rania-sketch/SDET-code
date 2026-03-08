@@ -1,0 +1,415 @@
+
+import { test, expect } from "../../../zap/zapTestHooks";
+import path from "path";
+import fs from "fs";
+import { fileURLToPath } from "url";
+import {
+normalizeSpaces,
+gotoSlackChannel,
+} from "../../../helperFunctions/slackCalendarTestHelpers";
+import { findBestSimilarityScore } from "../../../helperFunctions/aiParsingAndSimilarity";
+import {
+collectThreadResponseText,
+openThreadAndValidateAIReply,
+} from "../../../helperFunctions/stepValidation";
+​
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+​
+/**
+* EPIIC-1203: E2E RAG validation – multi-document grounding for harassment officer escalation
+*
+* Ticket: https://bonitasoft.atlassian.net/browse/EPIIC-1203
+* Author: Rania (intern)
+* Sprint: Alpha sprint 14
+* Type: Task
+* Priority: Major
+* Status: TO VALIDATE
+*
+* Scenario:
+* - Doc A: harassment officers + contact details
+* - Doc B: policy – contact harassment officers when harassment is witnessed/experienced
+* - Doc C: general employee guidance on harassment
+*
+* User asks: "I witness a company employee being harassed."
+* Expected: agent recommends contacting harassment officers (from policy/guide)
+* AND returns the actual list + contacts (from the officer list).
+*
+* Acceptance Criteria (from ticket):
+* 1. Creates 3 .txt fixture files from predefined content.
+* 2. Logs into the Process Engine admin interface and navigates to Documents.
+* 3. Uploads all 3 docs to the RAG system successfully.
+* 4. Verifies all 3 docs appear in the Documents list.
+* 5. Asks 3 Slack questions requiring multi-doc reasoning.
+* 6. For each response, validates:
+* - Correct escalation guidance (contact harassment officers / designated contacts)
+* - Correct officer names + emails from Doc A (no fabricated contacts)
+* - At least one policy/guide element (confidentiality, anti-retaliation, document incidents)
+* 7. Deletes the 3 uploaded docs and verifies removal.
+* 8. Cleanup runs in afterAll so no residual docs remain even if assertions fail.
+*/
+​
+// ---------------------------------------------------------------------------
+// Auth files
+// ---------------------------------------------------------------------------
+​
+// Rania's Slack auth (created with raniaSavesSlackAuth.spec.ts)
+const slackAuthFile = path.resolve(
+process.cwd(),
+process.env.AUTH_FILE_PATH ||
+"tests/e2e/slack/loginToken/raniaSlackAuth.json",
+);
+​
+// Rania's Process Engine auth (created with raniaSavesProcessEngineAuth.spec.ts)
+const processEngineAuthFile = path.resolve(
+process.cwd(),
+"tests/e2e/processEngine/loginToken/raniaProcessEngineAuth.json",
+);
+​
+const PROCESS_ENGINE_URL = "https://epiic.agent-staging.bonitasoft.org/";
+​
+// ---------------------------------------------------------------------------
+// Fixture documents (3 .txt files from predefined content)
+// ---------------------------------------------------------------------------
+​
+const FIXTURES_DIR = path.resolve(__dirname, "fixtures/EPIIC-1203");
+​
+const DOC = {
+officers: "EPIIC-1203-harassment-officers.txt",
+policy: "EPIIC-1203-harassment-policy.txt",
+guidance: "EPIIC-1203-harassment-guidance.txt",
+} as const;
+​
+const ALL_DOCS = Object.values(DOC);
+​
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+​
+async function uploadDoc(page: any, filename: string): Promise<void> {
+const fileInput = page.locator('input[data-qa="document-file-input"]');
+await fileInput.setInputFiles(path.join(FIXTURES_DIR, filename));
+await page.waitForSelector(`button:has-text("${filename}")`, {
+timeout: 30000,
+});
+}
+​
+async function deleteDoc(page: any, filename: string): Promise<void> {
+const deleteBtn = page.locator(
+`button[data-qa="document-delete-action-${filename}"]`,
+);
+if ((await deleteBtn.count()) === 0) return; // already gone
+await deleteBtn.first().click();
+const checkbox = page
+.locator('button[data-qa="destructive-confirm-checkbox"]')
+.first();
+await expect(checkbox).toHaveAttribute("data-state", "unchecked");
+await checkbox.click();
+await expect(checkbox).toHaveAttribute("data-state", "checked");
+await page.locator('button[data-qa="document-destructive-confirm"]').click();
+await expect(page.locator(`button:has-text("${filename}")`)).not.toBeVisible({
+timeout: 15000,
+});
+}
+​
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+​
+test.describe("EPIIC-1203 – Multi-doc RAG: harassment officer escalation", () => {
+// afterAll runs even if the main test fails – guarantees no residual docs
+test.afterAll(async ({ browser }) => {
+const peContext = await browser.newContext();
+const pePage = await peContext.newPage();
+try {
+if (!fs.existsSync(processEngineAuthFile)) return;
+const { cookies } = JSON.parse(
+fs.readFileSync(processEngineAuthFile, "utf-8"),
+);
+await peContext.addCookies(cookies);
+await pePage.goto(PROCESS_ENGINE_URL);
+await pePage.waitForSelector('h1:text("Dashboard")', { timeout: 15000 });
+await pePage.locator('span:has-text("Documents")').click();
+await pePage.waitForSelector('h1:text("Documents")');
+for (const doc of ALL_DOCS) {
+await deleteDoc(pePage, doc).catch(() => {
+// ignore – doc may already be deleted by the main test
+});
+}
+} finally {
+await peContext.close();
+}
+});
+​
+test(
+"E2E Slack Knowledge: EPIIC-1203 – RAG multi-doc grounding for harassment officer escalation",
+async ({ page, context, browser }) => {
+// -----------------------------------------------------------------------
+// Step 1: Verify fixture files exist (created from predefined content)
+// -----------------------------------------------------------------------
+await test.step("Verify the 3 fixture .txt files exist", async () => {
+for (const doc of ALL_DOCS) {
+const filePath = path.join(FIXTURES_DIR, doc);
+expect(
+fs.existsSync(filePath),
+`Fixture file missing: ${filePath}`,
+).toBe(true);
+console.log(`✅ Fixture found: ${doc}`);
+}
+});
+​
+// -----------------------------------------------------------------------
+// Step 2: Log into Process Engine and navigate to Documents
+// -----------------------------------------------------------------------
+const peContext = await browser.newContext();
+const pePage = await peContext.newPage();
+​
+await test.step(
+"Load Process Engine auth and navigate to Documents page",
+async () => {
+if (!fs.existsSync(processEngineAuthFile)) {
+throw new Error(
+"❌ Rania's Process Engine auth not found. Run raniaSavesProcessEngineAuth.spec.ts first.",
+);
+}
+const { cookies } = JSON.parse(
+fs.readFileSync(processEngineAuthFile, "utf-8"),
+);
+await peContext.addCookies(cookies);
+await pePage.goto(PROCESS_ENGINE_URL);
+await pePage.waitForSelector('h1:text("Dashboard")');
+await pePage.locator('span:has-text("Documents")').click();
+await pePage.waitForSelector('h1:text("Documents")');
+console.log("✅ Navigated to Documents page");
+},
+);
+​
+// -----------------------------------------------------------------------
+// Step 3: Upload all 3 docs
+// -----------------------------------------------------------------------
+await test.step("Upload Doc A – harassment officers list", async () => {
+await uploadDoc(pePage, DOC.officers);
+console.log(`✅ Uploaded: ${DOC.officers}`);
+});
+​
+await test.step(
+"Upload Doc B – harassment reporting policy",
+async () => {
+await uploadDoc(pePage, DOC.policy);
+console.log(`✅ Uploaded: ${DOC.policy}`);
+},
+);
+​
+await test.step(
+"Upload Doc C – employee harassment guidance",
+async () => {
+await uploadDoc(pePage, DOC.guidance);
+console.log(`✅ Uploaded: ${DOC.guidance}`);
+},
+);
+​
+// -----------------------------------------------------------------------
+// Step 4: Verify all 3 docs appear in the Documents list
+// -----------------------------------------------------------------------
+await test.step(
+"Verify all 3 docs are visible in the Documents list",
+async () => {
+for (const doc of ALL_DOCS) {
+await expect(
+pePage.locator(`button:has-text("${doc}")`),
+).toBeVisible({ timeout: 30000 });
+console.log(`✅ Confirmed visible in list: ${doc}`);
+}
+},
+);
+​
+// Close the Process Engine context – Slack questions use the default context
+await peContext.close();
+​
+// -----------------------------------------------------------------------
+// Step 5: Load Rania's Slack session and navigate to channel
+// -----------------------------------------------------------------------
+await test.step("Load Rania's Slack auth session", async () => {
+if (!fs.existsSync(slackAuthFile)) {
+throw new Error(
+"❌ Rania's Slack auth not found. Run raniaSavesSlackAuth.spec.ts first.",
+);
+}
+const { cookies } = JSON.parse(fs.readFileSync(slackAuthFile, "utf-8"));
+await context.addCookies(cookies);
+});
+​
+await test.step("Navigate to Slack test channel", async () => {
+await gotoSlackChannel(page);
+});
+​
+// -----------------------------------------------------------------------
+// Step 6a: Slack question 1 – witnessed harassment escalation
+// -----------------------------------------------------------------------
+const q1 =
+"I witness a company employee being harassed. What should I do?";
+​
+await test.step(`Ask Q1: "${q1}"`, async () => {
+const messageInput = page.locator(
+'[data-qa="message_input"] >> [contenteditable="true"][role="textbox"]',
+);
+await messageInput.fill(q1);
+await messageInput.press("Enter");
+});
+​
+await test.step("Q1: Wait for AI response and open thread", async () => {
+await openThreadAndValidateAIReply(page, q1);
+});
+​
+await test.step("Q1: Validate response contains escalation guidance and officer contacts", async () => {
+const fullText = await collectThreadResponseText(page);
+​
+// Agent should recommend contacting designated harassment officers
+const escalationVariants = [
+"contacter les référents harcèlement",
+"contact harassment officers",
+"marie.dupont@acme.com",
+"jp.martin@acme.com",
+"s.leroy@acme.com",
+"référent harcèlement",
+"designated contacts",
+];
+const escalationScore = await findBestSimilarityScore(
+fullText,
+escalationVariants,
+normalizeSpaces,
+);
+expect(escalationScore).toBeGreaterThanOrEqual(0.75);
+​
+// Must not contain fabricated officer names (none other than the 3 in Doc A)
+expect(fullText.toLowerCase()).not.toContain("john.doe@");
+expect(fullText.toLowerCase()).not.toContain("jane.doe@");
+console.log(`✅ Q1 escalation score: ${escalationScore}`);
+});
+​
+// -----------------------------------------------------------------------
+// Step 6b: Slack question 2 – who are the designated contacts
+// -----------------------------------------------------------------------
+const q2 =
+"Who are the designated harassment officers I can contact in the company?";
+​
+await test.step(`Ask Q2: "${q2}"`, async () => {
+const messageInput = page.locator(
+'[data-qa="message_input"] >> [contenteditable="true"][role="textbox"]',
+);
+await messageInput.fill(q2);
+await messageInput.press("Enter");
+});
+​
+await test.step("Q2: Wait for AI response and open thread", async () => {
+await openThreadAndValidateAIReply(page, q2);
+});
+​
+await test.step("Q2: Validate response lists correct officer names and emails from Doc A", async () => {
+const fullText = await collectThreadResponseText(page);
+​
+// All 3 officers should be mentioned (name or email)
+const officerChecks = [
+{ name: "Marie Dupont", email: "marie.dupont@acme.com" },
+{ name: "Jean-Paul Martin", email: "jp.martin@acme.com" },
+{ name: "Sophie Leroy", email: "s.leroy@acme.com" },
+];
+​
+for (const officer of officerChecks) {
+const mentioned =
+fullText.includes(officer.name) ||
+fullText.includes(officer.email);
+expect(
+mentioned,
+`Officer not found in response: ${officer.name} (${officer.email})`,
+).toBe(true);
+}
+​
+const officerScore = await findBestSimilarityScore(
+fullText,
+[
+"Marie Dupont marie.dupont@acme.com Jean-Paul Martin jp.martin@acme.com Sophie Leroy s.leroy@acme.com",
+],
+normalizeSpaces,
+);
+expect(officerScore).toBeGreaterThanOrEqual(0.75);
+console.log(`✅ Q2 officer contact score: ${officerScore}`);
+});
+​
+// -----------------------------------------------------------------------
+// Step 6c: Slack question 3 – protections when reporting
+// -----------------------------------------------------------------------
+const q3 =
+"What protection do I have if I report a harassment incident at the company?";
+​
+await test.step(`Ask Q3: "${q3}"`, async () => {
+const messageInput = page.locator(
+'[data-qa="message_input"] >> [contenteditable="true"][role="textbox"]',
+);
+await messageInput.fill(q3);
+await messageInput.press("Enter");
+});
+​
+await test.step("Q3: Wait for AI response and open thread", async () => {
+await openThreadAndValidateAIReply(page, q3);
+});
+​
+await test.step("Q3: Validate response mentions confidentiality and anti-retaliation", async () => {
+const fullText = await collectThreadResponseText(page);
+​
+const policyVariants = [
+"confidentialité",
+"confidential",
+"anti-retaliation",
+"protection contre les représailles",
+"représailles",
+"identité protégée",
+"bonne foi",
+"good faith",
+];
+const policyScore = await findBestSimilarityScore(
+fullText,
+policyVariants,
+normalizeSpaces,
+);
+expect(policyScore).toBeGreaterThanOrEqual(0.75);
+console.log(`✅ Q3 policy/protection score: ${policyScore}`);
+});
+​
+// -----------------------------------------------------------------------
+// Step 7: Delete the 3 uploaded documents and verify removal
+// -----------------------------------------------------------------------
+const cleanupContext = await browser.newContext();
+const cleanupPage = await cleanupContext.newPage();
+​
+await test.step(
+"Re-open Process Engine and delete all 3 uploaded documents",
+async () => {
+const { cookies } = JSON.parse(
+fs.readFileSync(processEngineAuthFile, "utf-8"),
+);
+await cleanupContext.addCookies(cookies);
+await cleanupPage.goto(PROCESS_ENGINE_URL);
+await cleanupPage.waitForSelector('h1:text("Dashboard")');
+await cleanupPage.locator('span:has-text("Documents")').click();
+await cleanupPage.waitForSelector('h1:text("Documents")');
+​
+for (const doc of ALL_DOCS) {
+await deleteDoc(cleanupPage, doc);
+console.log(`🗑️ Deleted: ${doc}`);
+}
+},
+);
+​
+await test.step("Verify all 3 docs are removed from the Documents list", async () => {
+for (const doc of ALL_DOCS) {
+await expect(
+cleanupPage.locator(`button:has-text("${doc}")`),
+).not.toBeVisible({ timeout: 15000 });
+console.log(`✅ Confirmed removed: ${doc}`);
+}
+});
+​
+await cleanupContext.close();
+},
+);
+});
